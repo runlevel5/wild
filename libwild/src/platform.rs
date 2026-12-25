@@ -2207,6 +2207,12 @@ pub(crate) trait Args: std::fmt::Debug + Send + Sync + 'static {
 
     fn should_export_all_dynamic_symbols(&self) -> bool;
 
+    /// Returns whether references to every symbol that the output defines bind to that definition,
+    /// even where the symbol is exported.
+    fn binds_all_definitions_locally(&self) -> bool {
+        false
+    }
+
     /// Returns whether all symbols from the specified input should be exported as dynamic symbols.
     fn should_export_dynamic(&self, lib_name: &[u8]) -> bool;
 

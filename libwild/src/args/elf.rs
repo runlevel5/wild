@@ -2647,6 +2647,10 @@ impl platform::Args for ElfArgs {
         self.export_all_dynamic_symbols
     }
 
+    fn binds_all_definitions_locally(&self) -> bool {
+        self.b_symbolic == BSymbolicKind::All
+    }
+
     fn should_export_dynamic(&self, lib_name: &[u8]) -> bool {
         !self.exclude_libs.should_exclude(lib_name)
     }

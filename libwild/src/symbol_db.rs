@@ -23,6 +23,7 @@ use crate::input_data::FileId;
 use crate::input_data::LoadedInputs;
 use crate::input_data::PRELUDE_FILE_ID;
 use crate::layout_rules::LayoutRulesBuilder;
+use crate::linker_script::Expression;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::OutputSections;
 use crate::output_section_map::OutputSectionMap;
@@ -30,7 +31,6 @@ use crate::parsing;
 use crate::parsing::InternalSymDefInfo;
 use crate::parsing::Prelude;
 use crate::parsing::Redirect;
-use crate::parsing::SymbolLoc;
 use crate::parsing::SymbolPlacement;
 use crate::parsing::SyntheticSymbols;
 use crate::part_id::PartId;
@@ -2017,7 +2017,14 @@ fn read_symbols_for_group<'data, P: Platform>(
 
     match shard.group {
         Group::Prelude(prelude) => {
-            prelude.load_symbols(shard, &mut outputs, version_script);
+            prelude.load_symbols(
+                shard,
+                &mut outputs,
+                version_script,
+                export_list,
+                args,
+                output_kind,
+            );
         }
         Group::Objects(parsed_input_objects) => {
             for obj in *parsed_input_objects {
@@ -2595,13 +2602,70 @@ impl TryFrom<usize> for SymbolId {
 }
 
 impl<'data, P: Platform> Prelude<'data, P> {
+    /// Returns, for each of our definitions, whether it's a `--defsym` whose value we know now
+    /// isn't an address. That's the case when its expression names no symbols other than
+    /// `--defsym` symbols for which the same holds.
+    fn constant_defsyms(&self) -> Vec<bool> {
+        // Where a name is defined more than once, the last definition supplies the value.
+        let mut last_definition = HashMap::new();
+        for (index, definition) in self.symbol_definitions.iter().enumerate() {
+            if matches!(definition.placement, SymbolPlacement::Redirect(_)) {
+                last_definition.insert(definition.name, index);
+            }
+        }
+
+        let mut states = vec![None; self.symbol_definitions.len()];
+        self.symbol_definitions
+            .iter()
+            .map(|definition| {
+                last_definition.get(definition.name).is_some_and(|&index| {
+                    self.is_constant_defsym(index, &last_definition, &mut states)
+                })
+            })
+            .collect()
+    }
+
+    fn is_constant_defsym(
+        &self,
+        index: usize,
+        last_definition: &HashMap<&[u8], usize>,
+        states: &mut [Option<bool>],
+    ) -> bool {
+        if let Some(known) = states[index] {
+            return known;
+        }
+        // A definition that refers back to itself finds this while we're still working on it.
+        states[index] = Some(false);
+
+        let SymbolPlacement::Redirect(redirect) = &self.symbol_definitions[index].placement else {
+            return false;
+        };
+        let mut is_constant = true;
+        redirect.expression.visit_expressions(&mut |e| {
+            if let Expression::Symbol(name) = e {
+                is_constant = is_constant
+                    && last_definition.get(name).is_some_and(|&index| {
+                        self.is_constant_defsym(index, last_definition, states)
+                    });
+            }
+            is_constant
+        });
+        states[index] = Some(is_constant);
+        is_constant
+    }
+
     fn load_symbols(
         &self,
         symbols_out: &mut SymbolWriterShard<'_, '_, 'data, P>,
         outputs: &mut SymbolLoadOutputs<'data>,
         version_script: &VersionScript,
+        export_list: Option<&ExportList<'data>>,
+        args: &P::Args,
+        output_kind: OutputKind,
     ) {
-        for definition in &self.symbol_definitions {
+        let constant_defsyms = self.constant_defsyms();
+
+        for (definition, is_constant) in self.symbol_definitions.iter().zip(constant_defsyms) {
             let symbol_id = symbols_out.next;
             let mut flags = match &definition.placement {
                 SymbolPlacement::Undefined | SymbolPlacement::ForceUndefined => {
@@ -2620,12 +2684,28 @@ impl<'data, P: Platform> Prelude<'data, P> {
                     outputs.add_non_versioned(PendingSymbol::new(symbol_id, definition.name));
                     ValueFlags::NON_INTERPOSABLE | ValueFlags::ABSOLUTE
                 }
-                SymbolPlacement::Redirect(redirect) => {
+                SymbolPlacement::Redirect(_) => {
                     outputs.add_non_versioned(PendingSymbol::new(symbol_id, definition.name));
-                    if matches!(redirect.loc, SymbolLoc::None) {
+
+                    if is_constant {
                         ValueFlags::NON_INTERPOSABLE | ValueFlags::ABSOLUTE
                     } else {
-                        ValueFlags::NON_INTERPOSABLE
+                        // Treat this like a symbol that a linker script defines. We don't know
+                        // yet whether its value is an address, and a shared object exports it,
+                        // so another definition can take its place at runtime.
+                        let binds_locally = !output_kind.is_shared_object()
+                            || (args.binds_all_definitions_locally()
+                                && !export_list.is_some_and(|list| {
+                                    crate::layout::export_list_matches_symbol::<P>(
+                                        list,
+                                        definition.name,
+                                    )
+                                }));
+                        let mut flags = ValueFlags::LINKER_SCRIPT;
+                        if binds_locally {
+                            flags |= ValueFlags::NON_INTERPOSABLE;
+                        }
+                        flags
                     }
                 }
             };

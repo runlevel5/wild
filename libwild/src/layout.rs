@@ -4077,6 +4077,29 @@ impl<'data, P: Platform> PreludeLayoutState<'data, P> {
                     if !resources.symbol_db.is_canonical(symbol_id) {
                         continue;
                     }
+                    // A shared object exports the symbol, so references to it need to go through
+                    // the dynamic symbol. `append_prelude_defsym_dynamic_symbols` adds that later.
+                    let visibility = if def_info.symbol.is_hidden() {
+                        Visibility::Hidden
+                    } else {
+                        Visibility::Default
+                    };
+                    let flags = resources.per_symbol_flags.flags_for_symbol(symbol_id);
+                    if resources.symbol_db.output_kind.is_shared_object()
+                        && !def_info.name.is_empty()
+                        && can_export_global_def(
+                            resources.symbol_db,
+                            visibility,
+                            symbol_id,
+                            flags,
+                            ExportSymbolsMode::All,
+                        )
+                    {
+                        resources
+                            .per_symbol_flags
+                            .get_atomic(symbol_id)
+                            .fetch_or(ValueFlags::EXPORT_DYNAMIC);
+                    }
                     load_redirect_referenced_symbol::<A>(resources, queue, scope, symbol_id);
                     load_expression_referenced_symbols::<A>(
                         resources,
