@@ -2017,7 +2017,7 @@ fn read_symbols_for_group<'data, P: Platform>(
 
     match shard.group {
         Group::Prelude(prelude) => {
-            prelude.load_symbols(shard, &mut outputs);
+            prelude.load_symbols(shard, &mut outputs, version_script);
         }
         Group::Objects(parsed_input_objects) => {
             for obj in *parsed_input_objects {
@@ -2599,6 +2599,7 @@ impl<'data, P: Platform> Prelude<'data, P> {
         &self,
         symbols_out: &mut SymbolWriterShard<'_, '_, 'data, P>,
         outputs: &mut SymbolLoadOutputs<'data>,
+        version_script: &VersionScript,
     ) {
         for definition in &self.symbol_definitions {
             let symbol_id = symbols_out.next;
@@ -2628,6 +2629,17 @@ impl<'data, P: Platform> Prelude<'data, P> {
                     }
                 }
             };
+            if matches!(definition.placement, SymbolPlacement::Redirect(_)) {
+                // As for a symbol that an object defines, a version script can make this local.
+                let name = UnversionedSymbolName::prehashed(definition.name);
+                match version_script {
+                    VersionScript::Rust(_) => flags |= ValueFlags::DOWNGRADE_TO_LOCAL,
+                    VersionScript::Regular(version_script) if version_script.is_local(&name) => {
+                        flags |= ValueFlags::DOWNGRADE_TO_LOCAL | ValueFlags::NON_INTERPOSABLE;
+                    }
+                    VersionScript::Regular(_) => {}
+                }
+            }
             if definition.symbol.is_hidden() {
                 flags |= ValueFlags::DOWNGRADE_TO_LOCAL;
             }
